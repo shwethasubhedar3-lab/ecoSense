@@ -1,3 +1,4 @@
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_BACKEND_URL,
@@ -42,7 +43,6 @@ const STORAGE_KEYS = {
 const MAX_HISTORY_POINTS = 300;
 const MAX_ALERTS = 150;
 const MAX_INTERVENTIONS = 100;
-// Avoid flooding alert log while a sensor stays continuously elevated
 const ALERT_COOLDOWN_MS = 20_000;
 
 function readStorage<T>(key: string, fallback: T): T {
@@ -63,19 +63,28 @@ function writeStorage(key: string, value: unknown): void {
   }
 }
 
-function buildInitialDemoAlerts(history: SensorReading[], thresholds: ThresholdConfig): AlertEvent[] {
+function buildInitialDemoAlerts(
+  history: SensorReading[],
+  thresholds: ThresholdConfig
+): AlertEvent[] {
   const events: AlertEvent[] = [];
+
   for (const r of history) {
     for (const key of SENSOR_KEYS) {
       const val = r[key];
       const level = evaluateSensorStatus(key, val, thresholds);
+
       if ((level === 'attention' || level === 'warning') && val !== null) {
         const alreadyRecent = events.some(
           (e) =>
             e.sensor === key &&
             e.level === level &&
-            Math.abs(new Date(r.timestamp).getTime() - new Date(e.timestamp).getTime()) < 60_000
+            Math.abs(
+              new Date(r.timestamp).getTime() -
+              new Date(e.timestamp).getTime()
+            ) < 60_000
         );
+
         if (!alreadyRecent) {
           events.unshift({
             id: `demo-alert-${key}-${r.timestamp}`,
@@ -91,6 +100,7 @@ function buildInitialDemoAlerts(history: SensorReading[], thresholds: ThresholdC
       }
     }
   }
+
   return events.slice(0, MAX_ALERTS);
 }
 
@@ -109,6 +119,32 @@ export interface LogInterventionInput {
   eventId?: string;
 }
 
+// Backend intervention response type
+export interface BackendIntervention {
+  id: string;
+  type: string;
+  start_time: string;
+  before_gas: number;
+  before_temperature: number;
+  before_humidity: number;
+  before_noise: number;
+  status: 'active' | 'completed';
+  after_gas?: number;
+  after_temperature?: number;
+  after_humidity?: number;
+  after_noise?: number;
+  end_time?: string;
+  reduction_percentage?: number | null;
+  result?: string;
+}
+
+interface InterventionApiResponse {
+  message?: string;
+  error?: string;
+  intervention?: BackendIntervention;
+  interventions?: BackendIntervention[];
+}
+
 export function useEcoSenseData() {
   const [mode, setModeState] = useState<AppMode>(() => {
     const saved = readStorage<string>(STORAGE_KEYS.mode, 'demo');
@@ -120,8 +156,13 @@ export function useEcoSenseData() {
   );
 
   const [thresholds, setThresholdsState] = useState<ThresholdConfig>(() => {
-    const saved = readStorage<ThresholdConfig | null>(STORAGE_KEYS.thresholds, null);
+    const saved = readStorage<ThresholdConfig | null>(
+      STORAGE_KEYS.thresholds,
+      null
+    );
+
     if (!saved) return DEFAULT_THRESHOLDS;
+
     return {
       temperature: saved.temperature ?? DEFAULT_THRESHOLDS.temperature,
       humidity: saved.humidity ?? DEFAULT_THRESHOLDS.humidity,
@@ -130,61 +171,94 @@ export function useEcoSenseData() {
     };
   });
 
-  const [detectionConfig, setDetectionConfigState] = useState<EventDetectionConfig>(() => {
-    const saved = readStorage<Partial<EventDetectionConfig> | null>(
-      STORAGE_KEYS.detectionConfig,
-      null
-    );
-    if (!saved) return DEFAULT_DETECTION_CONFIG;
-    return {
-      gasSpikeDelta: saved.gasSpikeDelta ?? DEFAULT_DETECTION_CONFIG.gasSpikeDelta,
-      gasSpikePercent: saved.gasSpikePercent ?? DEFAULT_DETECTION_CONFIG.gasSpikePercent,
-      gradualGasRise: saved.gradualGasRise ?? DEFAULT_DETECTION_CONFIG.gradualGasRise,
-      gradualMinReadings: saved.gradualMinReadings ?? DEFAULT_DETECTION_CONFIG.gradualMinReadings,
-      gradualMinFitPct: saved.gradualMinFitPct ?? DEFAULT_DETECTION_CONFIG.gradualMinFitPct,
-    };
-  });
+  const [detectionConfig, setDetectionConfigState] =
+    useState<EventDetectionConfig>(() => {
+      const saved = readStorage<Partial<EventDetectionConfig> | null>(
+        STORAGE_KEYS.detectionConfig,
+        null
+      );
 
-  const [eventSyncEnabled, setEventSyncEnabledState] = useState<boolean>(() =>
-    readStorage<boolean>(STORAGE_KEYS.eventSyncEnabled, false)
+      if (!saved) return DEFAULT_DETECTION_CONFIG;
+
+      return {
+        gasSpikeDelta:
+          saved.gasSpikeDelta ?? DEFAULT_DETECTION_CONFIG.gasSpikeDelta,
+        gasSpikePercent:
+          saved.gasSpikePercent ?? DEFAULT_DETECTION_CONFIG.gasSpikePercent,
+        gradualGasRise:
+          saved.gradualGasRise ?? DEFAULT_DETECTION_CONFIG.gradualGasRise,
+        gradualMinReadings:
+          saved.gradualMinReadings ??
+          DEFAULT_DETECTION_CONFIG.gradualMinReadings,
+        gradualMinFitPct:
+          saved.gradualMinFitPct ??
+          DEFAULT_DETECTION_CONFIG.gradualMinFitPct,
+      };
+    });
+
+  const [eventSyncEnabled, setEventSyncEnabledState] = useState<boolean>(
+    () => readStorage<boolean>(STORAGE_KEYS.eventSyncEnabled, false)
   );
+
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
-  // Initialize Demo Mode history & sample intervention together so timestamps match accurately
-  const initialDemoSeedRef = useRef<ReturnType<typeof createInitialDemoHistory> | null>(null);
+  // Initialize Demo Mode history
+  const initialDemoSeedRef =
+    useRef<ReturnType<typeof createInitialDemoHistory> | null>(null);
+
   if (!initialDemoSeedRef.current) {
     initialDemoSeedRef.current = createInitialDemoHistory(36);
   }
 
-  // Demo Mode state (strictly isolated from Live Mode)
+  // Demo Mode state
   const [demoHistory, setDemoHistory] = useState<SensorReading[]>(
     () => initialDemoSeedRef.current!.readings
   );
+
   const [demoPreset, setDemoPreset] = useState<DemoPreset>('normal');
   const [demoPaused, setDemoPaused] = useState(false);
-  const [demoAlerts, setDemoAlerts] = useState<AlertEvent[]>(() => {
-    const saved = readStorage<AlertEvent[] | null>(STORAGE_KEYS.demoAlerts, null);
-    return saved && Array.isArray(saved) ? saved : [];
-  });
-  // Always align demo interventions to the freshly generated demo timeline on load
-  const [demoInterventions, setDemoInterventions] = useState<InterventionRecord[]>(
-    () => initialDemoSeedRef.current!.sampleInterventions
-  );
 
-  // Live Mode state (strictly isolated from Demo Mode)
+  const [demoAlerts, setDemoAlerts] = useState<AlertEvent[]>(() => {
+    const saved = readStorage<AlertEvent[] | null>(
+      STORAGE_KEYS.demoAlerts,
+      null
+    );
+    return saved && Array.isArray(saved) ? saved : [];
+  });
+
+  const [demoInterventions, setDemoInterventions] =
+    useState<InterventionRecord[]>(
+      () => initialDemoSeedRef.current!.sampleInterventions
+    );
+
+  // Live Mode state
   const [liveHistory, setLiveHistory] = useState<SensorReading[]>(() => {
-    const saved = readStorage<SensorReading[] | null>(STORAGE_KEYS.liveHistory, null);
+    const saved = readStorage<SensorReading[] | null>(
+      STORAGE_KEYS.liveHistory,
+      null
+    );
     return saved && Array.isArray(saved) ? saved : [];
   });
+
   const [liveLatest, setLiveLatest] = useState<SensorReading | null>(null);
+
   const [liveAlerts, setLiveAlerts] = useState<AlertEvent[]>(() => {
-    const saved = readStorage<AlertEvent[] | null>(STORAGE_KEYS.liveAlerts, null);
+    const saved = readStorage<AlertEvent[] | null>(
+      STORAGE_KEYS.liveAlerts,
+      null
+    );
     return saved && Array.isArray(saved) ? saved : [];
   });
-  const [liveInterventions, setLiveInterventions] = useState<InterventionRecord[]>(() => {
-    const saved = readStorage<InterventionRecord[] | null>(STORAGE_KEYS.liveInterventions, null);
-    return saved && Array.isArray(saved) ? saved : [];
-  });
+
+  const [liveInterventions, setLiveInterventions] =
+    useState<InterventionRecord[]>(() => {
+      const saved = readStorage<InterventionRecord[] | null>(
+        STORAGE_KEYS.liveInterventions,
+        null
+      );
+      return saved && Array.isArray(saved) ? saved : [];
+    });
+
   const [liveConnected, setLiveConnected] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveLastUpdated, setLiveLastUpdated] = useState<string | null>(null);
@@ -192,16 +266,21 @@ export function useEcoSenseData() {
   const [historyFetchNote, setHistoryFetchNote] = useState<string | null>(null);
   const [isPollingNow, setIsPollingNow] = useState(false);
 
-  const lastAlertTrackerRef = useRef<Record<string, { level: string; time: number }>>({});
+  const lastAlertTrackerRef = useRef<
+    Record<string, { level: string; time: number }>
+  >({});
+
   const loggedEventIdsRef = useRef<Set<string>>(new Set());
   const seededDemoAlertsRef = useRef(false);
 
-  // Seed initial demo alerts once from initial demo history if none saved
+  // Seed initial demo alerts
   useEffect(() => {
     if (!seededDemoAlertsRef.current) {
       seededDemoAlertsRef.current = true;
+
       if (demoAlerts.length === 0 && demoHistory.length > 0) {
         const seeded = buildInitialDemoAlerts(demoHistory, thresholds);
+
         if (seeded.length > 0) {
           setDemoAlerts(seeded);
           writeStorage(STORAGE_KEYS.demoAlerts, seeded);
@@ -221,15 +300,27 @@ export function useEcoSenseData() {
         const level = evaluateSensorStatus(key, value, currentThresholds);
         const trackerKey = `${targetMode}:${key}`;
 
-        if ((level === 'attention' || level === 'warning') && value !== null) {
+        if (
+          (level === 'attention' || level === 'warning') &&
+          value !== null
+        ) {
           const prev = lastAlertTrackerRef.current[trackerKey];
+
           const shouldLog =
-            !prev || prev.level !== level || nowMs - prev.time >= ALERT_COOLDOWN_MS;
+            !prev ||
+            prev.level !== level ||
+            nowMs - prev.time >= ALERT_COOLDOWN_MS;
 
           if (shouldLog) {
-            lastAlertTrackerRef.current[trackerKey] = { level, time: nowMs };
+            lastAlertTrackerRef.current[trackerKey] = {
+              level,
+              time: nowMs,
+            };
+
             newEvents.push({
-              id: `${targetMode}-${key}-${reading.timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+              id: `${targetMode}-${key}-${reading.timestamp}-${Math.random()
+                .toString(36)
+                .slice(2, 6)}`,
               sensor: key,
               sensorLabel: SENSOR_METADATA[key].label,
               value,
@@ -266,6 +357,7 @@ export function useEcoSenseData() {
   const setMode = useCallback((nextMode: AppMode) => {
     setModeState(nextMode);
     writeStorage(STORAGE_KEYS.mode, nextMode);
+
     if (nextMode === 'live') {
       setLiveError(null);
     }
@@ -317,12 +409,15 @@ export function useEcoSenseData() {
 
   const clearDemoAndRegenerate = useCallback(() => {
     const fresh = createInitialDemoHistory(36);
+
     setDemoHistory(fresh.readings);
     setDemoInterventions(fresh.sampleInterventions);
     writeStorage(STORAGE_KEYS.demoInterventions, fresh.sampleInterventions);
+
     const seeded = buildInitialDemoAlerts(fresh.readings, thresholds);
     setDemoAlerts(seeded);
     writeStorage(STORAGE_KEYS.demoAlerts, seeded);
+
     setDemoPreset('normal');
     setDemoPaused(false);
   }, [thresholds]);
@@ -332,26 +427,38 @@ export function useEcoSenseData() {
     setDemoAlerts([]);
     setDemoInterventions([]);
     setDemoPaused(true);
+
     writeStorage(STORAGE_KEYS.demoAlerts, []);
     writeStorage(STORAGE_KEYS.demoInterventions, []);
+
     Object.keys(lastAlertTrackerRef.current).forEach((key) => {
       if (key.startsWith('demo:')) {
         delete lastAlertTrackerRef.current[key];
       }
     });
+
     for (const id of Array.from(loggedEventIdsRef.current)) {
-      if (id.startsWith('demo:')) loggedEventIdsRef.current.delete(id);
+      if (id.startsWith('demo:')) {
+        loggedEventIdsRef.current.delete(id);
+      }
     }
   }, []);
 
+  // Existing local intervention logging
   const logIntervention = useCallback(
     (input: LogInterventionInput) => {
-      const option = INTERVENTION_OPTIONS.find((o) => o.id === input.actionType);
+      const option = INTERVENTION_OPTIONS.find(
+        (o) => o.id === input.actionType
+      );
+
       const label =
         input.actionType === 'custom' && input.customLabel?.trim()
           ? input.customLabel.trim()
           : option?.label ?? 'Action logged';
-      const targetSensor = input.targetSensor ?? option?.defaultSensor ?? 'gas';
+
+      const targetSensor =
+        input.targetSensor ?? option?.defaultSensor ?? 'gas';
+
       const ts = input.timestampIso ?? new Date().toISOString();
 
       const record: InterventionRecord = {
@@ -378,11 +485,124 @@ export function useEcoSenseData() {
           return next;
         });
       }
+
       return record;
     },
     [mode]
   );
 
+  // ==========================================
+  // NEW: Start real backend intervention
+  // ==========================================
+  const startBackendIntervention = useCallback(
+    async (type: string): Promise<BackendIntervention> => {
+      if (mode !== 'live') {
+        throw new Error('Switch to Live Mode first.');
+      }
+
+      const base = normalizeBackendUrl(backendUrl);
+
+      if (!base) {
+        throw new Error('Backend URL is empty.');
+      }
+
+      const response = await fetch(
+        `${base}/api/intervention/start`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ type }),
+        }
+      );
+
+      const data: InterventionApiResponse = await response.json();
+
+      if (!response.ok || !data.intervention) {
+        throw new Error(
+          data.error || 'Could not start intervention.'
+        );
+      }
+
+      return data.intervention;
+    },
+    [mode, backendUrl]
+  );
+
+  // ==========================================
+  // NEW: Complete real backend intervention
+  // ==========================================
+  const completeBackendIntervention = useCallback(
+    async (): Promise<BackendIntervention> => {
+      if (mode !== 'live') {
+        throw new Error('Switch to Live Mode first.');
+      }
+
+      const base = normalizeBackendUrl(backendUrl);
+
+      if (!base) {
+        throw new Error('Backend URL is empty.');
+      }
+
+      const response = await fetch(
+        `${base}/api/intervention/complete`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      const data: InterventionApiResponse = await response.json();
+
+      if (!response.ok || !data.intervention) {
+        throw new Error(
+          data.error || 'Could not complete intervention.'
+        );
+      }
+
+      return data.intervention;
+    },
+    [mode, backendUrl]
+  );
+
+  // ==========================================
+  // NEW: Retrieve backend intervention history
+  // ==========================================
+  const fetchBackendInterventionHistory = useCallback(
+    async (): Promise<BackendIntervention[]> => {
+      const base = normalizeBackendUrl(backendUrl);
+
+      if (!base) {
+        throw new Error('Backend URL is empty.');
+      }
+
+      const response = await fetch(
+        `${base}/api/intervention/history`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+          },
+        }
+      );
+
+      const data: InterventionApiResponse = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.error || 'Could not retrieve intervention history.'
+        );
+      }
+
+      return data.interventions ?? [];
+    },
+    [backendUrl]
+  );
+
+  // Existing local intervention deletion
   const deleteIntervention = useCallback(
     (id: string) => {
       if (mode === 'demo') {
@@ -402,14 +622,17 @@ export function useEcoSenseData() {
     [mode]
   );
 
-  // Demo Mode interval (matches 3s live cadence)
+  // Demo Mode interval
   useEffect(() => {
     if (mode !== 'demo' || demoPaused) return;
+
     const timer = window.setInterval(() => {
       setDemoHistory((prev) => {
         const last = prev[prev.length - 1] ?? null;
         const nextReading = generateDemoReading(demoPreset, last);
+
         recordAlertsForReading(nextReading, thresholds);
+
         return [...prev, nextReading].slice(-MAX_HISTORY_POINTS);
       });
     }, POLL_INTERVAL_MS);
@@ -420,6 +643,7 @@ export function useEcoSenseData() {
   // Live Mode GET /api/latest polling
   const fetchLiveLatest = useCallback(async () => {
     const base = normalizeBackendUrl(backendUrl);
+
     if (!base) {
       setLiveConnected(false);
       setLiveError('Backend URL is empty. Configure it in Settings.');
@@ -427,7 +651,11 @@ export function useEcoSenseData() {
     }
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 2800);
+    const timeoutId = window.setTimeout(
+      () => controller.abort(),
+      2800
+    );
+
     setIsPollingNow(true);
 
     try {
@@ -438,7 +666,9 @@ export function useEcoSenseData() {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status} (${response.statusText || 'request failed'})`);
+        throw new Error(
+          `HTTP ${response.status} (${response.statusText || 'request failed'})`
+        );
       }
 
       const data: unknown = await response.json();
@@ -446,7 +676,9 @@ export function useEcoSenseData() {
 
       if (!parsed) {
         setLiveConnected(true);
-        setLiveError('Backend responded, but no valid sensor values were found in the JSON payload.');
+        setLiveError(
+          'Backend responded, but no valid sensor values were found in the JSON payload.'
+        );
         setLiveLastUpdated(new Date().toISOString());
         return;
       }
@@ -455,10 +687,12 @@ export function useEcoSenseData() {
       setLiveError(null);
       setLiveLatest(parsed);
       setLiveLastUpdated(parsed.timestamp);
+
       recordAlertsForReading(parsed, thresholds);
 
       setLiveHistory((prev) => {
         const last = prev[prev.length - 1];
+
         if (
           last &&
           last.timestamp === parsed.timestamp &&
@@ -469,12 +703,15 @@ export function useEcoSenseData() {
         ) {
           return prev;
         }
+
         const next = [...prev, parsed].slice(-MAX_HISTORY_POINTS);
         writeStorage(STORAGE_KEYS.liveHistory, next);
+
         return next;
       });
     } catch (err) {
       setLiveConnected(false);
+
       const isHttpsToHttp =
         typeof window !== 'undefined' &&
         window.location.protocol === 'https:' &&
@@ -500,6 +737,7 @@ export function useEcoSenseData() {
   // Live Mode GET /api/history
   const fetchLiveHistory = useCallback(async () => {
     const base = normalizeBackendUrl(backendUrl);
+
     if (!base) {
       setHistoryFetchNote('Backend URL is empty.');
       return;
@@ -507,8 +745,12 @@ export function useEcoSenseData() {
 
     setIsFetchingHistory(true);
     setHistoryFetchNote(null);
+
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+    const timeoutId = window.setTimeout(
+      () => controller.abort(),
+      5000
+    );
 
     try {
       const response = await fetch(`${base}/api/history`, {
@@ -522,139 +764,216 @@ export function useEcoSenseData() {
       }
 
       const json: unknown = await response.json();
+
       const rawArray = Array.isArray(json)
         ? json
-        : json && typeof json === 'object' && Array.isArray((json as Record<string, unknown>).readings)
-        ? ((json as Record<string, unknown>).readings as unknown[])
-        : null;
+        : json &&
+            typeof json === 'object' &&
+            Array.isArray((json as Record<string, unknown>).readings)
+          ? (json as Record<string, unknown>).readings as unknown[]
+          : null;
 
       if (!rawArray) {
-        setHistoryFetchNote('Unexpected /api/history format. Expected a JSON array or { readings: [...] }.');
+        setHistoryFetchNote(
+          'Unexpected /api/history format. Expected a JSON array or { readings: [...] }.'
+        );
         return;
       }
 
       const parsedList = rawArray
         .map((item, idx) => parseBackendReading(item, 'live', idx))
         .filter((item): item is SensorReading => item !== null)
-        .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+        .sort(
+          (a, b) =>
+            new Date(a.timestamp).getTime() -
+            new Date(b.timestamp).getTime()
+        )
         .slice(-MAX_HISTORY_POINTS);
 
       if (parsedList.length === 0) {
-        setHistoryFetchNote('Backend returned 0 valid historical readings.');
+        setHistoryFetchNote(
+          'Backend returned 0 valid historical readings.'
+        );
         return;
       }
 
       setLiveHistory(parsedList);
       writeStorage(STORAGE_KEYS.liveHistory, parsedList);
+
       setLiveLatest(parsedList[parsedList.length - 1]);
       setLiveLastUpdated(parsedList[parsedList.length - 1].timestamp);
-      setHistoryFetchNote(`Loaded ${parsedList.length} readings from backend.`);
+
+      setHistoryFetchNote(
+        `Loaded ${parsedList.length} readings from backend.`
+      );
     } catch {
-      setHistoryFetchNote(`Could not fetch ${base}/api/history. Make sure the Flask backend is reachable and allows CORS.`);
+      setHistoryFetchNote(
+        `Could not fetch ${base}/api/history. Make sure the Flask backend is reachable and allows CORS.`
+      );
     } finally {
       window.clearTimeout(timeoutId);
       setIsFetchingHistory(false);
     }
   }, [backendUrl]);
 
-  // Trigger Live polling every 3 seconds when in Live Mode
+  // Trigger Live polling every 3 seconds
   useEffect(() => {
     if (mode !== 'live') return;
+
     fetchLiveLatest();
-    const timer = window.setInterval(fetchLiveLatest, POLL_INTERVAL_MS);
+
+    const timer = window.setInterval(
+      fetchLiveLatest,
+      POLL_INTERVAL_MS
+    );
+
     return () => window.clearInterval(timer);
   }, [mode, fetchLiveLatest]);
 
   // Test arbitrary backend URL from Settings
-  const testBackendConnection = useCallback(async (urlToTest: string): Promise<ConnectionTestResult> => {
-    const base = normalizeBackendUrl(urlToTest);
-    if (!base) {
-      return { ok: false, message: 'Please enter a backend URL first.' };
-    }
-    try {
-      new URL(base);
-    } catch {
-      return { ok: false, message: 'Invalid URL format. Include http:// or https://.' };
-    }
+  const testBackendConnection = useCallback(
+    async (urlToTest: string): Promise<ConnectionTestResult> => {
+      const base = normalizeBackendUrl(urlToTest);
 
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 3500);
-    try {
-      const response = await fetch(`${base}/api/latest`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: controller.signal,
-      });
-      if (!response.ok) {
+      if (!base) {
         return {
           ok: false,
-          message: `Server replied with HTTP ${response.status}. Check your /api/latest route.`,
+          message: 'Please enter a backend URL first.',
         };
       }
-      const data: unknown = await response.json();
-      const parsed = parseBackendReading(data, 'live');
-      if (!parsed) {
+
+      try {
+        new URL(base);
+      } catch {
         return {
           ok: false,
-          message: 'Connected, but JSON did not contain temperature, humidity, gas, or noise values.',
+          message: 'Invalid URL format. Include http:// or https://.',
         };
       }
-      return {
-        ok: true,
-        message: 'Successfully connected and received valid sensor data.',
-        sample: parsed,
-      };
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return { ok: false, message: 'Connection timed out after 3.5 seconds.' };
+
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(
+        () => controller.abort(),
+        3500
+      );
+
+      try {
+        const response = await fetch(`${base}/api/latest`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          return {
+            ok: false,
+            message: `Server replied with HTTP ${response.status}. Check your /api/latest route.`,
+          };
+        }
+
+        const data: unknown = await response.json();
+        const parsed = parseBackendReading(data, 'live');
+
+        if (!parsed) {
+          return {
+            ok: false,
+            message:
+              'Connected, but JSON did not contain temperature, humidity, gas, or noise values.',
+          };
+        }
+
+        return {
+          ok: true,
+          message: 'Successfully connected and received valid sensor data.',
+          sample: parsed,
+        };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return {
+            ok: false,
+            message: 'Connection timed out after 3.5 seconds.',
+          };
+        }
+
+        return {
+          ok: false,
+          message:
+            'Unable to reach backend. Check the laptop IP, Flask server status, CORS headers, or HTTP/HTTPS mismatch.',
+        };
+      } finally {
+        window.clearTimeout(timeoutId);
       }
-      return {
-        ok: false,
-        message: 'Unable to reach backend. Check the laptop IP, Flask server status, CORS headers, or HTTP/HTTPS mismatch.',
-      };
-    } finally {
-      window.clearTimeout(timeoutId);
-    }
-  }, []);
+    },
+    []
+  );
 
   const connectionState: ConnectionState =
-    mode === 'demo' ? 'demo' : liveConnected ? 'connected' : 'disconnected';
+    mode === 'demo'
+      ? 'demo'
+      : liveConnected
+        ? 'connected'
+        : 'disconnected';
 
   const currentReading: SensorReading | null =
-    mode === 'demo' ? demoHistory[demoHistory.length - 1] ?? null : liveLatest;
+    mode === 'demo'
+      ? demoHistory[demoHistory.length - 1] ?? null
+      : liveLatest;
 
-  const activeHistory: SensorReading[] = mode === 'demo' ? demoHistory : liveHistory;
-  const activeAlerts: AlertEvent[] = mode === 'demo' ? demoAlerts : liveAlerts;
+  const activeHistory: SensorReading[] =
+    mode === 'demo' ? demoHistory : liveHistory;
+
+  const activeAlerts: AlertEvent[] =
+    mode === 'demo' ? demoAlerts : liveAlerts;
+
   const activeInterventions: InterventionRecord[] =
     mode === 'demo' ? demoInterventions : liveInterventions;
-  const lastUpdated: string | null =
-    mode === 'demo' ? currentReading?.timestamp ?? null : liveLastUpdated;
 
-  // Run all event analytics features live over the active mode's strictly isolated history
+  const lastUpdated: string | null =
+    mode === 'demo'
+      ? currentReading?.timestamp ?? null
+      : liveLastUpdated;
+
+  // Run event analytics
   const analytics = useMemo(
-    () => runEventAnalytics(activeHistory, thresholds, activeInterventions, detectionConfig),
+    () =>
+      runEventAnalytics(
+        activeHistory,
+        thresholds,
+        activeInterventions,
+        detectionConfig
+      ),
     [activeHistory, thresholds, activeInterventions, detectionConfig]
   );
 
-  // Generate deduplicated alerts for newly detected ECO-EVT-XXXX spike / gradual episodes
+  // Generate deduplicated alerts for detected events
   useEffect(() => {
     if (analytics.episodes.length === 0) return;
 
     const existingAlerts = mode === 'demo' ? demoAlerts : liveAlerts;
+
     const existingKeys = new Set(
-      existingAlerts.filter((a) => a.eventId).map((a) => `${mode}:${a.eventId}`)
+      existingAlerts
+        .filter((a) => a.eventId)
+        .map((a) => `${mode}:${a.eventId}`)
     );
 
     const freshAlerts: AlertEvent[] = [];
+
     for (const ep of analytics.episodes) {
       const dedupeKey = `${mode}:${ep.eventId}`;
-      if (loggedEventIdsRef.current.has(dedupeKey) || existingKeys.has(dedupeKey)) {
+
+      if (
+        loggedEventIdsRef.current.has(dedupeKey) ||
+        existingKeys.has(dedupeKey)
+      ) {
         loggedEventIdsRef.current.add(dedupeKey);
         continue;
       }
-      // Only raise alerts for episodes detected from valid history
+
       if (ep.peakPrimaryValue === null) continue;
+
       loggedEventIdsRef.current.add(dedupeKey);
+
       freshAlerts.push({
         id: `${mode}-evt-alert-${ep.eventId}-${ep.startTime}`,
         sensor: ep.primarySensor,
@@ -671,6 +990,7 @@ export function useEcoSenseData() {
     }
 
     if (freshAlerts.length === 0) return;
+
     if (mode === 'demo') {
       setDemoAlerts((prev) => {
         const next = [...freshAlerts, ...prev].slice(0, MAX_ALERTS);
@@ -686,15 +1006,19 @@ export function useEcoSenseData() {
     }
   }, [analytics.episodes, mode, demoAlerts, liveAlerts]);
 
-  // Optional sync of live events & interventions to Flask backend (/api/events & /api/interventions)
+  // Optional event sync (existing feature)
   const syncEventsToBackend = useCallback(async () => {
     const base = normalizeBackendUrl(backendUrl);
+
     if (!base) {
       setSyncMessage('Backend URL is empty.');
       return;
     }
+
     if (mode !== 'live') {
-      setSyncMessage('Switch to Live Mode to sync hardware events to Flask. Demo events are never synced.');
+      setSyncMessage(
+        'Switch to Live Mode to sync hardware events to Flask. Demo events are never synced.'
+      );
       return;
     }
 
@@ -712,7 +1036,9 @@ export function useEcoSenseData() {
         percent_change: ep.percentIncrease,
         duration_seconds: Math.round(ep.durationSeconds),
         recovery_duration_seconds:
-          ep.recoveryDurationSeconds !== null ? Math.round(ep.recoveryDurationSeconds) : null,
+          ep.recoveryDurationSeconds !== null
+            ? Math.round(ep.recoveryDurationSeconds)
+            : null,
         recovery_pattern: ep.recoveryPattern,
         status: ep.status,
         fingerprint_name: ep.fingerprint.name,
@@ -767,12 +1093,27 @@ export function useEcoSenseData() {
   // Auto-sync live events only when user explicitly opts in
   useEffect(() => {
     if (!eventSyncEnabled || mode !== 'live' || !liveConnected) return;
-    if (analytics.episodes.length === 0 && analytics.interventions.length === 0) return;
+
+    if (
+      analytics.episodes.length === 0 &&
+      analytics.interventions.length === 0
+    ) {
+      return;
+    }
+
     const t = window.setTimeout(() => {
       syncEventsToBackend();
     }, 1500);
+
     return () => window.clearTimeout(t);
-  }, [eventSyncEnabled, mode, liveConnected, analytics.episodes.length, analytics.interventions.length, syncEventsToBackend]);
+  }, [
+    eventSyncEnabled,
+    mode,
+    liveConnected,
+    analytics.episodes.length,
+    analytics.interventions.length,
+    syncEventsToBackend,
+  ]);
 
   const clearLiveHistory = useCallback(() => {
     setLiveHistory([]);
@@ -815,6 +1156,12 @@ export function useEcoSenseData() {
     clearLiveHistory,
     logIntervention,
     deleteIntervention,
+
+    // New backend intervention functions
+    startBackendIntervention,
+    completeBackendIntervention,
+    fetchBackendInterventionHistory,
+
     demoPreset,
     setDemoPreset,
     demoPaused,
